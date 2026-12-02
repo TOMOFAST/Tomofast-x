@@ -22,8 +22,8 @@ module gravity_field
 
   private
 
-  ! Gravitational constant (SI units).
-  real(kind=CUSTOM_REAL), parameter :: G_grav = 6.674e-11
+  ! Gravitational constant (SI units), the 2022 CODATA recommended value.
+  real(kind=CUSTOM_REAL), parameter :: G_grav = 6.67430e-11_CUSTOM_REAL
 
   public :: graviprism_full
   public :: graviprism_z
@@ -33,15 +33,69 @@ module gravity_field
 contains
 
 !==========================================================================================
+! Safe evaluation of log(x + r), where r = sqrt(x^2 + y^2 + z^2).
+!
+! For x < 0 the sum x + r suffers from cancellation, and it vanishes when y = z = 0,
+! i.e., when the data point lies on the line of a prism edge. We then use the identity
+!   log(x + r) = log((y^2 + z^2) / (r - x)),
+! and for y^2 + z^2 = 0 we return its finite part, -log(-2 x). The omitted part, log(y^2 + z^2),
+! does not contribute to the field of the prism: in the gravity formulas it is multiplied by zero,
+! and in the gravity gradient formulas it cancels between the two prism corners lying on that line
+! (unless the data point lies on the prism edge itself, where the gradient is singular).
+!
+! After Fukushima (2020), Geophys. J. Int. 222, 1898-1908, as implemented in the Choclo library
+! (Fatiando a Terra), function _safe_log.
+!==========================================================================================
+pure function safe_log(x, y, z, r) result(res)
+  double precision, intent(in) :: x, y, z, r
+  double precision :: res
+  double precision :: s
+
+  if (r == 0.d0) then
+    res = 0.d0
+  else if (x < 0.d0) then
+    s = y**2 + z**2
+    if (s == 0.d0) then
+      res = -log(-2.d0 * x)
+    else
+      res = log(s / (r - x))
+    endif
+  else
+    res = log(x + r)
+  endif
+
+end function safe_log
+
+!==========================================================================================
 ! Compute all components of gravity field.
 ! Surface topography is included and taken into account in the calculations.
 ! IMPORTANT: We purposely do all the calculations for "integral_computed" in double precision below,
 ! for accuracy reasons, and then convert the result back to single precision at the endif needed.
+!
+! Formula: Blakely (1995), Eq. (9.3), Z axis positive down.
+!
+! NOTE on the arctangent branch.
+! The term z * arctan(x y / (z R)) of Eq. (9.3) must be evaluated with the principal value of
+! the arctangent, in (-pi/2, pi/2): only then the antiderivative is continuous over the prism,
+! and the formula holds for any data location (above, below, beside or inside the prism).
+! Blakely's subroutine GBOX (B.6) instead uses atan2(x y, z R) shifted to [0, 2 pi), which is
+! correct only for data located above the prism: for data below the prism and inside its
+! horizontal footprint it adds a constant 4 pi G (Z2 - Z1) to the kernel.
+! As the arctangent is odd, z * arctan(x y / (z R)) = |z| * arctan(x y / (|z| R)), so we use
+! atan2 with a non-negative second argument: this gives the principal value, with no division,
+! and it is well defined when the data lie in the plane of a prism face (z = 0).
+! The same applies to the X and Y components, with the axes permuted.
+!
+! NOTE on the logarithms.
+! They are evaluated with the function safe_log, so that the data can be located anywhere,
+! including in the plane of a prism face and on the line of a prism edge.
+! The gravity field is finite and continuous everywhere, also on the prism edges and vertices.
 !==========================================================================================
 subroutine graviprism_full(nelements, grid, Xdata, Ydata, Zdata, LineX, LineY, LineZ, myrank)
   integer, intent(in) :: nelements
   type(t_grid), intent(in) :: grid
   real(kind=CUSTOM_REAL), intent(in) :: Xdata, Ydata, Zdata
+  ! Not used (kept for interface compatibility).
   integer, intent(in) :: myrank
 
   real(kind=CUSTOM_REAL), intent(out) :: LineX(nelements)
@@ -49,7 +103,6 @@ subroutine graviprism_full(nelements, grid, Xdata, Ydata, Zdata, LineX, LineY, L
   real(kind=CUSTOM_REAL), intent(out) :: LineZ(nelements)
 
   ! Local variables.
-  double precision, parameter :: twopi = 2.d0 * pi
   double precision, parameter, dimension(2) :: signo = (/-1.0d0, 1.0d0/)
 
   double precision :: XX(2), YY(2), ZZ(2)
@@ -78,41 +131,19 @@ subroutine graviprism_full(nelements, grid, Xdata, Ydata, Zdata, LineX, LineY, L
 
           Rs = sqrt(XX(K)**2 + YY(L)**2 + ZZ(M)**2)
 
-          arg1 = atan2(YY(L) * ZZ(M), XX(K) * Rs)
-          arg2 = atan2(XX(K) * ZZ(M), YY(L) * Rs)
-          arg3 = atan2(XX(K) * YY(L), ZZ(M) * Rs)
+          ! Principal value of the arctangent (see the note in the subroutine header).
+          arg1 = atan2(YY(L) * ZZ(M), abs(XX(K)) * Rs)
+          arg2 = atan2(XX(K) * ZZ(M), abs(YY(L)) * Rs)
+          arg3 = atan2(XX(K) * YY(L), abs(ZZ(M)) * Rs)
 
-          if (arg1 < 0) then
-            arg1 = arg1 + twopi
-          endif
-          if (arg2 < 0) then
-            arg2 = arg2 + twopi
-          endif
-          if (arg3 < 0) then
-            arg3 = arg3 + twopi
-          endif
+          ! log(Rs + XX), log(Rs + YY) and log(Rs + ZZ).
+          arg4 = safe_log(XX(K), YY(L), ZZ(M), Rs)
+          arg5 = safe_log(YY(L), XX(K), ZZ(M), Rs)
+          arg6 = safe_log(ZZ(M), XX(K), YY(L), Rs)
 
-          arg4 = Rs + XX(K)
-          arg5 = Rs + YY(L)
-          arg6 = Rs + ZZ(M)
-
-          if (arg4 <= 0.) then
-            call exit_MPI("Data coordinate coincides with model grid boundary (YZ). Adjust the model grid!", myrank, 0)
-          endif
-          if (arg5 <= 0.) then
-            call exit_MPI("Data coordinate coincides with model grid boundary (XZ). Adjust the model grid!", myrank, 0)
-          endif
-          if (arg6 <= 0.) then
-            call exit_MPI("Data coordinate coincides with model grid boundary (XY). Adjust the model grid!", myrank, 0)
-          endif
-
-          arg4 = log(arg4)
-          arg5 = log(arg5)
-          arg6 = log(arg6)
-
-          gx = gx + dmu * (XX(K) * arg1 - YY(L) * arg6 - ZZ(M) * arg5)
-          gy = gy + dmu * (YY(L) * arg2 - ZZ(M) * arg4 - XX(K) * arg6)
-          gz = gz + dmu * (ZZ(M) * arg3 - XX(K) * arg5 - YY(L) * arg4)
+          gx = gx + dmu * (abs(XX(K)) * arg1 - YY(L) * arg6 - ZZ(M) * arg5)
+          gy = gy + dmu * (abs(YY(L)) * arg2 - ZZ(M) * arg4 - XX(K) * arg6)
+          gz = gz + dmu * (abs(ZZ(M)) * arg3 - XX(K) * arg5 - YY(L) * arg4)
         enddo
       enddo
     enddo
@@ -127,17 +158,18 @@ end subroutine graviprism_full
 
 !==========================================================================================
 ! Compute Z-components of gravity field (a reduced version of graviprism_full).
+! Valid for any data location, including below the prism (see the notes in graviprism_full).
 !==========================================================================================
 subroutine graviprism_z(nelements, grid, Xdata, Ydata, Zdata, LineZ, myrank)
   integer, intent(in) :: nelements
   type(t_grid), intent(in) :: grid
   real(kind=CUSTOM_REAL), intent(in) :: Xdata, Ydata, Zdata
+  ! Not used (kept for interface compatibility).
   integer, intent(in) :: myrank
 
   real(kind=CUSTOM_REAL), intent(out) :: LineZ(nelements)
 
   ! Local variables.
-  double precision, parameter :: twopi = 2.d0 * pi
   double precision, parameter, dimension(2) :: signo = (/-1.0d0, 1.0d0/)
 
   double precision :: XX(2), YY(2), ZZ(2)
@@ -164,26 +196,14 @@ subroutine graviprism_z(nelements, grid, Xdata, Ydata, Zdata, LineZ, myrank)
 
           Rs = sqrt(XX(K)**2 + YY(L)**2 + ZZ(M)**2)
 
-          arg3 = atan2(XX(K) * YY(L), ZZ(M) * Rs)
+          ! Principal value of the arctangent (see the note in graviprism_full).
+          arg3 = atan2(XX(K) * YY(L), abs(ZZ(M)) * Rs)
 
-          if (arg3 < 0) then
-            arg3 = arg3 + twopi
-          endif
+          ! log(Rs + XX) and log(Rs + YY).
+          arg4 = safe_log(XX(K), YY(L), ZZ(M), Rs)
+          arg5 = safe_log(YY(L), XX(K), ZZ(M), Rs)
 
-          arg4 = Rs + XX(K)
-          arg5 = Rs + YY(L)
-
-          if (arg4 <= 0.) then
-            call exit_MPI("Data coordinate coincides with model grid boundary (YZ). Adjust the model grid!", myrank, 0)
-          endif
-          if (arg5 <= 0.) then
-            call exit_MPI("Data coordinate coincides with model grid boundary (XZ). Adjust the model grid!", myrank, 0)
-          endif
-
-          arg4 = log(arg4)
-          arg5 = log(arg5)
-
-          gz = gz + dmu * (ZZ(M) * arg3 - XX(K) * arg5 - YY(L) * arg4)
+          gz = gz + dmu * (abs(ZZ(M)) * arg3 - XX(K) * arg5 - YY(L) * arg4)
         enddo
       enddo
     enddo
@@ -203,6 +223,18 @@ end subroutine graviprism_z
 !   Z axis convention: positive down
 !   density: kg/m3
 !   output unit: m s-2 m-1
+!
+! NOTE on the arctangent branch of the ZZ component.
+! The ZZ term is -arctan(x y / (z R)), with the principal value of the arctangent, in (-pi/2, pi/2).
+! Using atan2(x y, z R) shifted to [0, 2 pi) instead is correct for data located outside the prism,
+! but adds 4 pi G to the kernel for data located inside the prism.
+! For data lying exactly in the plane of the top or bottom face (z = 0), where the ZZ component is
+! discontinuous inside the horizontal footprint of the prism, we take the limit from outside the prism.
+!
+! NOTE on the logarithms (XY, YZ and ZX components).
+! They are evaluated with the function safe_log, so that the data can be located in the plane of
+! a prism face or on the line of a prism edge outside the prism.
+! On the edges and vertices of the prism itself the gravity gradient is singular: the code stops there.
 !==============================================================================================
 subroutine gradiprism_full(nelements, grid, Xdata, Ydata, Zdata, LineXX, LineYY, LineZZ, LineXY, LineYZ, LineZX, myrank)
   integer, intent(in) :: nelements
@@ -224,9 +256,8 @@ subroutine gradiprism_full(nelements, grid, Xdata, Ydata, Zdata, LineXX, LineYY,
   double precision :: XX(2), YY(2), ZZ(2)
   double precision :: vxx, vxy, vyy, vzx, vyz, vzz
   double precision :: gxx, gxy, gyy, gzx, gyz, gzz
-  double precision :: arg1, arg2, arg3
-  double precision :: arg21, arg22, arg31, arg32
-  double precision :: dmu, Rs
+  double precision :: dmu, Rs, sz
+  logical :: on_x, on_y, on_z, in_x, in_y, in_z
   integer :: i, k, l, m
 
   do i = 1, nelements
@@ -237,6 +268,20 @@ subroutine gradiprism_full(nelements, grid, Xdata, Ydata, Zdata, LineXX, LineYY,
     YY(2) = dble(Ydata - grid%Y2(i))
     ZZ(1) = -dble(Zdata - grid%Z1(i))
     ZZ(2) = -dble(Zdata - grid%Z2(i))
+
+    ! Check if the data point lies on an edge (or a vertex) of the prism, where the gradient is singular:
+    ! it is then in the planes of two (or three) pairs of faces, and within the prism extent along the remaining axis.
+    on_x = (XX(1) == 0.d0 .or. XX(2) == 0.d0)
+    on_y = (YY(1) == 0.d0 .or. YY(2) == 0.d0)
+    on_z = (ZZ(1) == 0.d0 .or. ZZ(2) == 0.d0)
+    in_x = (XX(1) >= 0.d0 .and. XX(2) <= 0.d0)
+    in_y = (YY(1) >= 0.d0 .and. YY(2) <= 0.d0)
+    in_z = (ZZ(1) <= 0.d0 .and. ZZ(2) >= 0.d0)
+
+    if ((on_x .and. on_y .and. in_z) .or. (on_x .and. on_z .and. in_y) .or. (on_y .and. on_z .and. in_x)) then
+      call exit_MPI("Data point lies on an edge of a model cell, where the gravity gradient is singular. "// &
+                    "Adjust the model grid!", myrank, 0)
+    endif
 
     gxx = 0.d0
     gxy = 0.d0
@@ -254,7 +299,6 @@ subroutine gradiprism_full(nelements, grid, Xdata, Ydata, Zdata, LineXX, LineYY,
 
           vxx = atan2(XX(K) * YY(L), XX(K)**2 + Rs * ZZ(M) + ZZ(M)**2)
           vyy = atan2(XX(K) * YY(L), Rs**2 + Rs * ZZ(M) - XX(K)**2)
-          vzz = -atan2(XX(K) * YY(L), Rs * ZZ(M))
 
           if (vxx < 0) then
             vxx = vxx + twopi
@@ -262,30 +306,25 @@ subroutine gradiprism_full(nelements, grid, Xdata, Ydata, Zdata, LineXX, LineYY,
           if (vyy < 0) then
             vyy = vyy + twopi
           endif
-          if (vzz < 0) then
-            vzz = vzz + twopi
+
+          ! Sign of z. For data in the plane of a horizontal face (z = 0) take the limit from outside the prism.
+          if (ZZ(M) > 0.d0) then
+            sz = 1.d0
+          else if (ZZ(M) < 0.d0) then
+            sz = -1.d0
+          else
+            sz = -signo(M)
           endif
 
-          arg1 = Rs + ZZ(M)
-          arg21 = Rs - YY(L)
-          arg22 = Rs + YY(L)
-          arg31 = Rs - XX(K)
-          arg32 = Rs + XX(K)
+          ! Principal value of the arctangent (see the note in the subroutine header).
+          vzz = -sz * atan2(XX(K) * YY(L), Rs * abs(ZZ(M)))
 
-          if (arg22 == 0. .or. arg32 == 0.) then
-            call exit_MPI("Zero denominator in gradiprism_full! Adjust the model grid.", myrank, 0)
-          endif
-
-          arg2 = arg21 / arg22
-          arg3 = arg31 / arg32
-
-          if (arg1 <= 0. .or. arg2 <= 0. .or. arg3 <= 0.) then
-            call exit_MPI("Bad log argument in gradiprism_full! Adjust the model grid.", myrank, 0)
-          endif
-
-          vxy = log(arg1)
-          vzx = 0.5d0 * log(arg2)
-          vyz = 0.5d0 * log(arg3)
+          ! Note: 0.5 * log((Rs - YY) / (Rs + YY)) = -log(Rs + YY) + 0.5 * log(XX**2 + ZZ**2),
+          ! where the last term does not depend on YY and so cancels in the sum over the prism corners.
+          ! The same applies to the YZ component, with XX and YY swapped.
+          vxy = safe_log(ZZ(M), XX(K), YY(L), Rs)
+          vzx = -safe_log(YY(L), XX(K), ZZ(M), Rs)
+          vyz = -safe_log(XX(K), YY(L), ZZ(M), Rs)
 
           gxx = gxx + dmu * vxx
           gyy = gyy + dmu * vyy
@@ -310,6 +349,9 @@ end subroutine gradiprism_full
 
 !==========================================================================================
 ! Reduced version of gradiprism_full
+! Valid for data located outside or inside the prism (see the note in gradiprism_full).
+! Note: unlike gradiprism_full, there is no check for data lying on the horizontal edges or
+! vertices of the prism, where the ZZ component is singular.
 !==========================================================================================
 subroutine gradiprism_zz(nelements, grid, Xdata, Ydata, Zdata, LineZZ)
   integer, intent(in) :: nelements
@@ -319,13 +361,12 @@ subroutine gradiprism_zz(nelements, grid, Xdata, Ydata, Zdata, LineZZ)
   real(kind=CUSTOM_REAL), intent(out) :: LineZZ(nelements)
 
   ! Local variables.
-  double precision, parameter :: twopi = 2.d0 * pi
   double precision, parameter, dimension(2) :: signo = (/-1.0d0, 1.0d0/)
 
   double precision :: XX(2), YY(2), ZZ(2)
   double precision :: vzz
   double precision :: gzz
-  double precision :: dmu, Rs
+  double precision :: dmu, Rs, sz
   integer :: i, k, l, m
 
   do i = 1, nelements
@@ -346,11 +387,17 @@ subroutine gradiprism_zz(nelements, grid, Xdata, Ydata, Zdata, LineZZ)
 
           Rs = sqrt(XX(K)**2 + YY(L)**2 + ZZ(M)**2)
 
-          vzz = -atan2(XX(K) * YY(L), Rs * ZZ(M))
-
-          if (vzz < 0) then
-            vzz = vzz + twopi
+          ! Sign of z. For data in the plane of a horizontal face (z = 0) take the limit from outside the prism.
+          if (ZZ(M) > 0.d0) then
+            sz = 1.d0
+          else if (ZZ(M) < 0.d0) then
+            sz = -1.d0
+          else
+            sz = -signo(M)
           endif
+
+          ! Principal value of the arctangent (see the note in gradiprism_full).
+          vzz = -sz * atan2(XX(K) * YY(L), Rs * abs(ZZ(M)))
 
           gzz = gzz + dmu * vzz
         enddo
